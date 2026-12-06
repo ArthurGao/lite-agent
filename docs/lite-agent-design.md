@@ -1,6 +1,6 @@
 # lite-agent Design Document
 
-**Status: S1–S7 done (2026-11-21); v0.3.1 (2026-11-26): the PG store gives `SeqConflict` when two writers append to the same tail at once; v0.3.0 (2026-11-26, event vocabulary V=2): masking of old tool results with lite-context's `fit()` (§6); v0.2.5: the compactor now uses lite-context (§6, §13); events and projection, tool loop, `@tool`, budgets, gate, pause / resume, `fallback_role`, skills, memory, compaction, PG session store, CLI, lite-eval target (S5), HTTP shell (S6), Temporal runner and inbox / timer (S7). v0.1.0 (S5.5, event vocabulary V=1 frozen) and v0.2.0 are released. P0 is lite-model v0.4.0's `turn()`. The repo is public at github.com/ArthurGao/lite-agent. First host: llm-steward's reconcile troubleshooting assistant (decided by the owner 2026-11-21, §16).**
+**Status: S1–S7 done (2026-11-21); unreleased (2026-12-06, event vocabulary V=3): gates — a `Deny` wins over a `PauseFor` (§8), stuck detection (§5 rule 12, off by default), invalid calls — a limit in a row and elision of corrected turns (§5 rule 13, elision off by default); v0.3.1 (2026-11-26): the PG store gives `SeqConflict` when two writers append to the same tail at once; v0.3.0 (2026-11-26, event vocabulary V=2): masking of old tool results with lite-context's `fit()` (§6); v0.2.5: the compactor now uses lite-context (§6, §13); events and projection, tool loop, `@tool`, budgets, gate, pause / resume, `fallback_role`, skills, memory, compaction, PG session store, CLI, lite-eval target (S5), HTTP shell (S6), Temporal runner and inbox / timer (S7). v0.1.0 (S5.5, event vocabulary V=1 frozen) and v0.2.0 are released. P0 is lite-model v0.4.0's `turn()`. The repo is public at github.com/ArthurGao/lite-agent. First host: llm-steward's reconcile troubleshooting assistant (decided by the owner 2026-11-21, §16).**
 When this document conflicts with the code, update it in the same change and say why in the commit.
 
 ## 0. Decision log
@@ -25,6 +25,8 @@ The reasons for decisions are written only here; other sections cite §0. "owner
 | 2026-11-20 | Temporal is an optional extra (`lite-agent[temporal]`), done after the core is stable; the event log is the source of truth, Temporal holds only progress | proposed | KB §7.3 "two orchestrators"; cairn is already "Temporal holds progress only" |
 | 2026-11-20 | For a TypeScript host, tools go through MCP first (the host starts an MCP server and lite-agent is the client); second choice is "pause, the host executes and sends back the result" | proposed | MCP is a ready-made standard, and the same server can also serve Claude Code / Codex |
 | 2026-11-20 | No streaming in v1; the event granularity is "one turn" | proposed | lite-model does not do streaming (its design §1 Non-goals); see §16 |
+| 2026-12-06 | Gates: a `Deny` from any gate wins over a `PauseFor`; an approval answers only the gates that asked (§8) | owner | Before, the first `PauseFor` paused at once and the approval skipped every gate, so a person's yes could override another gate's refusal |
+| 2026-12-06 | Stuck detection (§5 rule 12) and elision of corrected invalid turns (§5 rule 13) are loop options, off by default; so is the limit on invalid calls in a row (`Budget.mistakes`, default `None`; 6 is the suggested value) | owner (the three changes, V=3); defaults proposed | §0 rule "measure, don't guess": a rule that changes what the model sees waits for its eval (`agent-ollama-loop.yaml`). The limit only ends a run that is already lost, like the turn budget |
 
 ## 1. Overview
 
@@ -106,12 +108,14 @@ class Agent:
     runner: Runner = InProcessRunner()
     clock: Callable[[], datetime] = ...         # event times
     ids: Callable[[], str] = ...                # session and run ids
-    gates: Sequence[Gate] = ()                  # S2b: asked in order before a tool runs (§8)
+    gates: Sequence[Gate] = ()                  # S2b: asked in order before a tool runs; Deny wins over PauseFor (§8)
     done: Callable[[Sequence[Event]], str | None] | None = None   # S2c: None = done; text = still open
     skills: SkillSource | None = None           # S3a: index in the system prompt + `load_skill`
     memory: Memory | None = None                # S3a: `recall` / `remember`
     compaction: Compactor | None = None         # S3b: None = nothing is summarised
     compact_role: str = "compact"               # S3b: the lite-model role that writes summaries
+    stuck: bool = False                         # V=3: nudge, then stop, a model repeating itself (§5 rule 12)
+    elide_invalid: bool = False                 # V=3: hide corrected invalid turns (§5 rule 13)
 
     async def run(self, task: str, *, session_id: str | None = None,
                   run_id: str | None = None, new_session: bool = False) -> RunResult: ...  # S6: run_id, new_session
@@ -125,7 +129,7 @@ class RunResult:
     session_id: str
     run_id: str
     outcome: Literal["completed", "failed", "paused"]
-    stop: StopReason            # end_turn | terminal_tool | budget_turns | truncated | error   (S2 adds more)
+    stop: StopReason            # end_turn | terminal_tool | budget_turns | truncated | error   (S2 adds more; V=3: stuck, mistakes)
     text: str | None            # the last assistant text, when there is one
     error: RunError | None      # kind: model | store | harness; the exception's type name, never upstream text
     usage: Usage                # this run's model calls, summed; an unknown part stays None
@@ -183,6 +187,7 @@ class Budget:                                   # S2a; turns / tokens / cost_usd
     tool_result_chars: int = 20_000
     tool_timeout_s: float = 60.0
     auto_continues: int = 2                     # per run (S2c)
+    mistakes: int | None = None                 # V=3: invalid calls in a row before stop=mistakes (§5 rule 13); off by default
 
 class Gate(Protocol):                           # S2b: asked before a tool call executes
     name: str
@@ -248,6 +253,11 @@ to**, not the newest version of the code: types that already existed in V=1 are 
 `tool_results_masked` is written with `v=2` (it is rejected with `v=1`). So a session that has not turned on
 masking is all `v=1`, and a v0.2.5 worker or shell still reads it; only for a session that has had a masking event
 written does old code reject it.
+**V=3 (2026-12-06, unreleased)**: added the event `turns_elided` (§5 rule 13), the `run_finished` stops `stuck` and
+`mistakes` (§5 rules 12, 13) and the `user_message` origin `stuck`. A new value in an old type follows the same
+rule as a new type: an event that uses one is written with `v=3` (and refused with a lower `v`), while the values
+that existed before keep their old `v`. So a V=2 reader refuses such an event by its version, rather than with a
+validation error, and a session that never used a V=3 value or event stays readable by V=1 / V=2 code.
 **`V = 1` has been frozen since v0.1.0** (released 2026-11-21): it stayed 1 until the release because there were no
 old logs to read. From then on, changing the shape of any event must raise `V` by one and keep the code that reads
 the old version: a log stored in the PostgreSQL store (from S4 on) must always stay readable.
@@ -258,7 +268,7 @@ if a shape changed while V did not.
 | --- | --- | --- |
 | `session_started` | The first event of a session; its `run_id` is the run that opened the session. The lineage of a fork is not an event but store metadata (parent session, fork point; fixed in S4a, the same in both stores) | no |
 | `run_started` | `run_id`, how it was triggered (run / resume), **a snapshot of this run**: the main role, `fallback_role`, the system prompt verbatim, the full definition of every tool (name, description, JSON schema) | system and tools |
-| `user_message` | The text; `origin`: task (S1); steering / follow_up / auto_continue / resume are added in S2 | yes |
+| `user_message` | The text; `origin`: task (S1); steering / follow_up / auto_continue / resume are added in S2; `stuck` (V=3): the nudge of §5 rule 12 | yes |
 | `model_turn` | lite-model's `AssistantTurn.blocks`, stored as is in the order the endpoint gave them (`Text`, `ToolCall`, `Opaque`, which is Anthropic's thinking block); `stop`, role, provenance, usage | yes |
 | `tool_started` | `call_id`, tool name, arguments, `external`; written after validation and the gates, **before** the tool executes (or is handed to the host to execute). A validation failure, `Deny` and `PauseFor` do not write it (§8) | no |
 | `tool_result` | `call_id`, the content (already truncated), `is_error`, `error_kind` (`invalid_args` / `denied` / `exception` / `timeout` / `truncated_turn` / `outcome_unknown`), `executed` (whether the tool was called), `origin` (`executed` / `external` / `reconciled`), `terminal`, the original length | yes |
@@ -267,7 +277,8 @@ if a shape changed while V did not.
 | `paused` / `resumed` | `paused.waiting`: one item for each call waited on (`call_id`, the reason `approval` / `tool` / `reconcile`, the note the gate gives to people); `resumed`: `approve` (call id → approved or not) and the list of call ids that came with results (the results themselves are in `tool_result`) | no |
 | `model_error` | The error type of the failed call, role, `purpose` (`turn`, or `compact`: a summary that was not written), usage (`None` when unavailable) | no |
 | `model_switched` | from / to role, the reason (§5 rule 11) | no |
-| `run_finished` | outcome, stop, total usage | no |
+| `turns_elided` (V=3) | `seqs`: the `model_turn` and `tool_result` events hidden from the model from here on (§5 rule 13); each seq once | yes (leaves those events out) |
+| `run_finished` | outcome, stop (V=3 adds `stuck`, `mistakes`), total usage | no |
 
 - **Validated on write, stricter than on read**: an invalid event is rejected, does not enter the log and has no
   side effect.
@@ -419,6 +430,34 @@ if a shape changed while V did not.
       compaction call that fails itself or goes over budget = the run fails.
     - `RunResult` states `switched=True` and the usage of each model separately. Evals turn fallback off by
       default, or report grouped by model.
+12. **Stuck detection (optional, off by default; V=3)**: `Agent(stuck=True)`. After a turn's calls are all
+    settled and the loop is about to call the model again, `stuck.detect(log)` — a pure function of the log —
+    looks at the answered calls of the **current run** (after the latest `run_started`, so `resume()` starts
+    clean). Calls are compared by name and arguments (`json.dumps(arguments, sort_keys=True)`), never by call id,
+    and each with its result (content and whether it is an error). A hit is any of: the same call with the same
+    error 3 times in a row (`SAME_ERROR`), the same call with the same successful result 4 times in a row
+    (`SAME_RESULT`), two calls taking turns, each with its same result, 6 calls in a row (`ALTERNATING`). The first
+    hit in a run writes one `user_message` with `origin=stuck`, whose text names the repeated call (written into
+    the event, §4); a hit after that nudge in the same run ends it with `outcome=failed`, `stop=stuck`. The window
+    is not reset by the nudge: a model that makes the same call once more after being told is stopped at once.
+    Calls of a truncated turn (rule 1) are not checked there.
+13. **Invalid calls (V=3)**: a call refused for its arguments (`invalid_args`: unknown tool, arguments that did not
+    parse or do not validate; never executed) is a result the model sees, like any other.
+    - **A limit in a row**: `Budget.mistakes` (default `None` = no limit, owner 2026-12-06: off until the eval; 6 suggested). After a turn's calls are settled,
+      the run's tail of tool results is counted back: when the last `mistakes` results are all invalid calls, the
+      run ends with `outcome=failed`, `stop=mistakes`. Any other result resets the count; the count reads the
+      whole session (like the budgets, §5 rule 6), so a resume does not reset it, but the next valid call does.
+    - **Elision of corrected turns (optional, off by default)**: `Agent(elide_invalid=True)`. When the turn just
+      settled has every call answered and none invalid, every earlier turn whose every call was an invalid call
+      (and that is not hidden already nor covered by a compaction) is hidden with its results: one
+      `turns_elided` event records their seqs, and the projection leaves those events out, so it stays a pure
+      function of the log and a replay gives the same requests. A whole turn goes or stays, so each `tool_use`
+      keeps its `tool_result`; a turn that mixes valid and invalid calls stays. A turn also stays when a **later**
+      turn holds an `Opaque` block: that thinking block was produced with the turn in its history and would no
+      longer be accepted without it (§4). The second request still shows the mistake (the model needs the error
+      to correct itself); from the request after the correction on, it is gone. The log keeps everything.
+    - Order after a settled turn: the limit, then elision, then stuck detection (rule 12).
+
 ## 6. Context: system, skills, memory, compaction
 
 - The **system prompt** is part of the `run_started` snapshot and does not change within a run (§4, §5 rule 4).
@@ -569,11 +608,16 @@ if a shape changed while V did not.
   error `error_kind=exception`; a `terminal` external tool can still end the run when it succeeds.
 ## 8. Budgets, gates, pausing
 
-- `Budget(turns, tokens, cost_usd, auto_continues, tool_result_chars, tool_timeout_s)`: all optional, and by default
-  only `turns=30`. For the scope see §5 rule 6.
+- `Budget(turns, tokens, cost_usd, auto_continues, tool_result_chars, tool_timeout_s, mistakes)`: all optional, and
+  by default only `turns=30`. For the scope see §5 rule 6; `mistakes` is §5 rule 13.
 - A `Gate` runs before every tool call executes: `Allow`, `Deny(reason)` (sent back to the model as an error
   result), `PauseFor(approval)` (the run ends with `paused`). Credentials stay outside the agent; approval makes the
   run end instead of leaving the process hanging and waiting (KB §12.4).
+- **The gates are asked in order and a refusal wins** (2026-12-06): the first `Deny` ends the asking and the call
+  is refused. A `PauseFor` does not end it: the later gates are still asked, so a `Deny` from any of them wins over
+  an earlier gate's wish to ask a person (before, the first `PauseFor` paused at once, and the person's approval
+  then skipped every gate, so it could override a later gate's `Deny`). The call waits for the first gate that
+  asked; `Waiting.gate` names it.
 - **Pause and resume**: on pausing, a `paused` event is written and `RunResult.outcome="paused"`; `resume()` reads
   the log, writes `resumed` and the matching input (the approval decision or the tool result), and continues from
   the next step. Resuming does not depend on the memory of the original process.
@@ -599,8 +643,13 @@ if a shape changed while V did not.
   block the other calls in the same turn (the model sent them in parallel and they do not depend on each other); as
   long as one is waiting, the run writes `paused` and ends with `outcome=paused`, and `RunResult.pause` lists each
   waiting call and its reason.
-  - After approval (`approve=True`) the gate is not asked again: the person's decision replaces the gate.
-    `approve=False` → `error_kind=denied`.
+  - After approval (`approve=True`) the approval answers **the gates that asked about this call** (every
+    `Waiting` with `reason=approval` for it in the `paused` events since its turn, by `gate` name); they are not
+    asked again. Every other gate is asked again as for a new call: a `Deny` still refuses the call, and a
+    `PauseFor` from another gate makes it wait once more, for that gate (two gates that ask get two approvals,
+    one after the other). `approve=False` → `error_kind=denied`. Gates are told apart by `name`, so an `Agent`
+    refuses two gates with the same name (`ValueError`, like tool names): otherwise approving one would skip the
+    other, refusal included (Codex adversarial review, 2026-12-06).
   - **Waiting for approval is written in the log** (the `paused` event): a call that has not got a decision keeps
     waiting, and on resume the gate is not asked again, regardless of which gates the `Agent` that resumes it is
     configured with now. A decision for one call does not release another call in the same turn that is waiting.
@@ -1655,6 +1704,21 @@ Every stage closes with step 4 of the AGENTS.md Workflow: `/simplify`, then a re
   runs hit the cache. One mutation check left stale bytecode (a change of the same size, restored within the same
   second; Python goes by mtime and size and kept running the mutant), which made the data-pinning test fail during
   the review; it passed after deleting the `.pyc`, and every later mutation check carries `PYTHONDONTWRITEBYTECODE=1`.
+- **Gates, stuck detection, invalid calls (2026-12-06, event vocabulary V=3, unreleased)**, owner-approved:
+  (c) gates — every gate is asked until one refuses, so a `Deny` wins over an earlier `PauseFor`; on resume after
+  approval the gates that asked are answered and the others are asked again (§8;
+  `tests/unit/test_pause_resume.py`: a later gate's refusal wins, a refusal after approval still wins, two
+  asking gates get two approvals; gate names must be unique — Codex's adversarial review found that a shared name
+  let one approval skip a refusing gate; the existing first-refusal test only gained a name for its second gate).
+  (a) stuck detection, `src/lite_agent/stuck.py` (§5 rule 12;
+  `tests/unit/test_stuck.py`). (b) invalid calls, `src/lite_agent/invalid.py` (§5 rule 13;
+  `tests/unit/test_elision.py`). The vocabulary fingerprint for V=3 was added to `test_vocabulary.py`; the pin
+  `V == 2` in `test_masking.py` became `V >= 2`; `test_events.py`'s one-of-each list gained the V=3 events.
+  Offline: `detect()` over the full logs of the 15 scripted fake tasks (S5 and long) at every point the loop asks
+  it: 0 hits on 15 completed runs. The stored eval runs (`eval/lite-eval/runs/`) keep only each event's type and
+  seq, and no PostgreSQL store holds sessions, so no real-model log could be checked. The before / after eval on
+  Ollama (`eval/lite-eval/suites/agent-ollama-loop.yaml`, rule 13 of AGENTS.md) is not run yet; until it is,
+  stuck detection and elision stay off by default.
 
 ## 16. Open questions
 

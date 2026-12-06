@@ -59,7 +59,7 @@ def shown_results(messages: Any) -> list[str]:
 
 
 def test_the_vocabulary_is_version_2() -> None:
-    assert V == 2
+    assert V >= 2  # masking arrived with V=2; V=3 (2026-12-06) added stuck and elision
 
 
 def test_a_masked_event_round_trips_and_says_what_is_shown() -> None:

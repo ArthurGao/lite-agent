@@ -30,6 +30,7 @@ from lite_agent.events import (
     ToolResultEvent,
     ToolResultsMasked,
     ToolStarted,
+    TurnsElided,
     UserMessage,
     blocks_of,
     provenance_data,
@@ -38,8 +39,10 @@ from lite_agent.events import (
     usage_of,
 )
 from lite_agent.gates import Allow, Deny, PauseFor, RunContext
+from lite_agent.invalid import corrected, invalid_in_a_row
 from lite_agent.projection import Projection, derive, history, last_turn, unanswered_calls
 from lite_agent.result import Pause, Resume, RunError, RunResult, ToolOutcome, Waiting
+from lite_agent.stuck import detect
 from lite_agent.tools import Tool, ToolContext
 
 if TYPE_CHECKING:
@@ -156,6 +159,29 @@ class _Run:
         if not isinstance(answer, str):
             raise TypeError(f"Agent.done must return text or None, not {type(answer).__name__}")
         return answer if answer.strip() else None
+
+    def nudged(self) -> bool:
+        """Whether this run has told the model it is repeating itself (§5 rule 12)."""
+        return any(
+            isinstance(e, UserMessage) and e.seq > self.opened and e.origin == "stuck"
+            for e in self.log
+        )
+
+    async def progress(self) -> RunResult | None:
+        """After a turn's calls are settled and the loop is to go on: is it getting anywhere?
+        Too many invalid calls in a row end the run, and invalid turns a correct one has made
+        moot may be hidden (§5 rule 13). A model seen repeating itself is told so once; the
+        second time the run ends (§5 rule 12). Returns the run's result when it ends here."""
+        limit = self.agent.budget.mistakes
+        if limit is not None and invalid_in_a_row(self.log) >= limit:
+            return await self.finish("failed", "mistakes")
+        if self.agent.elide_invalid and (seqs := corrected(self.log)):
+            await self.append(partial(TurnsElided, seqs=seqs))
+        if self.agent.stuck and (hit := detect(self.log)) is not None:
+            if self.nudged():
+                return await self.finish("failed", "stuck")
+            await self.append(partial(UserMessage, text=hit.nudge, origin="stuck"))
+        return None
 
     def over_budget(self) -> StopReason | None:
         """The budget the session has used up, if any: checked before a model call, so the call
@@ -295,9 +321,13 @@ class _Run:
             return await self.run_tool(tool, call, started.arguments)
         return Waiting(call.id, "reconcile")
 
-    async def admit(self, call: ToolCall, approved: bool | None) -> bool | Waiting:
+    async def admit(
+        self, call: ToolCall, approved: bool | None, answered: frozenset[str] = frozenset()
+    ) -> bool | Waiting:
         """A call nothing has been done about yet: refuse it, wait for a person, or start it.
-        `approved` is a person's answer from `resume()`: it stands in for the gates."""
+        `approved` is a person's answer from `resume()`: it answers the gates in `answered` (the
+        ones that asked about this call). Every other gate is still asked, and any refusal wins
+        over a wish to ask a person (§8)."""
         tool = self.agent.tool(call.name)
         if approved is False:
             return await self.refuse(call, NOT_APPROVED, "denied")
@@ -307,10 +337,12 @@ class _Run:
             return await self.refuse(call, BAD_ARGUMENTS)
         if (problem := tool.validate(call.arguments)) is not None:
             return await self.refuse(call, problem)
-        if approved is None and self.agent.gates:
+        gates = [g for g in self.agent.gates if not (approved and g.name in answered)]
+        if gates:
             # built per call: a gate sees what the calls before this one did (§5 rule 10)
             context = RunContext(self.session_id, self.run_id, tuple(self.log))
-            for gate in self.agent.gates:
+            wait: Waiting | None = None
+            for gate in gates:
                 # Fail closed: a gate that raises, or answers with anything but a decision, has
                 # not given permission. The call is refused and the run goes on (§5 rule 7).
                 try:
@@ -325,8 +357,12 @@ class _Run:
                     return await self.refuse(call, why, "denied")
                 if isinstance(decision, Deny):
                     return await self.refuse(call, DENIED.format(reason=decision.reason), "denied")
-                if isinstance(decision, PauseFor):
-                    return Waiting(call.id, "approval", decision.reason, gate.name)
+                if isinstance(decision, PauseFor) and wait is None:
+                    # the first gate that wants a person; the rest are still asked, since a
+                    # refusal must win over an approval that has not been given yet
+                    wait = Waiting(call.id, "approval", decision.reason, gate.name)
+            if wait is not None:
+                return wait
         arguments = dict(call.arguments)
         await self.append(
             partial(
@@ -361,7 +397,7 @@ class _Run:
             elif approved is None and call.id in turn.awaiting:
                 settled = turn.awaiting[call.id]  # still a person's to decide: no gate is asked
             else:
-                settled = await self.admit(call, approved)
+                settled = await self.admit(call, approved, turn.asked.get(call.id, frozenset()))
             if isinstance(settled, Waiting):
                 waiting.append(settled)
             else:
@@ -534,6 +570,8 @@ class _Run:
             if calls:
                 await self.append(turn)
                 if (ended := await self.settle_turn()) is not None:
+                    return ended
+                if (ended := await self.progress()) is not None:
                     return ended
                 continue
             # A text-only turn. Cut off: ask it to go on. Otherwise it is a report, and the

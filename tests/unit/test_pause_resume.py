@@ -93,12 +93,76 @@ async def test_a_denied_call_is_answered_without_running_and_the_run_goes_on() -
 
 async def test_gates_are_asked_in_order_and_the_first_refusal_wins() -> None:
     first, second = Gate(pay=Deny("first says no")), Gate(pay=PauseFor("second would ask"))
+    second.name = "second"  # gate names are unique (2026-12-06)
     model = AsyncFakeModel(agent=[call(("c1", "pay", {})), say("Ok.")])
     a = agent(model, Recording().tool("pay"), gates=[first, second])
     result = await a.run("Pay.")
     assert result.outcome == "completed"
     assert "first says no" in results_of(await events_of(a, "id1"))[0].content
     assert second.asked == []
+
+
+async def test_a_refusal_from_a_later_gate_wins_over_an_earlier_one_that_would_ask() -> None:
+    # Deny beats PauseFor whatever the order: a person must not be asked to approve a call
+    # another gate refuses, nor may the approval override that refusal.
+    first, second = Gate(pay=PauseFor("first would ask")), Gate(pay=Deny("second says no"))
+    second.name = "second"
+    tools = Recording()
+    model = AsyncFakeModel(agent=[call(("c1", "pay", {})), say("Ok.")])
+    a = agent(model, tools.tool("pay"), gates=[first, second])
+
+    result = await a.run("Pay.")
+
+    assert (result.outcome, result.pause) == ("completed", None)
+    events = await events_of(a, "id1")
+    assert "paused" not in kinds(events)
+    (denied,) = results_of(events)
+    assert (denied.error_kind, denied.executed) == ("denied", False)
+    assert "second says no" in denied.content
+    assert tools.ran == []
+    assert len(second.asked) == 1
+
+
+async def test_after_approval_the_other_gates_are_asked_and_a_refusal_still_wins() -> None:
+    # The approval answers the gate that asked; a gate that refuses on resume (it reads the
+    # log, which may have changed) still refuses.
+    asker, later = Gate(pay=PauseFor("ask")), Gate()
+    later.name = "limits"  # gates are told apart by name
+    tools = Recording()
+    model = AsyncFakeModel(agent=[call(("c1", "pay", {})), say("Ok.")])
+    a = agent(model, tools.tool("pay"), gates=[asker, later])
+    paused = await a.run("Pay.")
+    assert paused.outcome == "paused"
+
+    later.decisions["pay"] = Deny("over the limit now")
+    result = await a.resume(paused.session_id, Resume(approve={"c1": True}))
+
+    assert result.outcome == "completed"
+    (denied,) = results_of(await events_of(a, "id1"))
+    assert (denied.error_kind, denied.executed) == ("denied", False)
+    assert "over the limit now" in denied.content
+    assert tools.ran == []
+    assert len(asker.asked) == 1  # the person answered this gate: it is not asked again
+    assert len(later.asked) == 2
+
+
+async def test_two_gates_that_ask_each_get_their_own_approval() -> None:
+    first, second = Gate(pay=PauseFor("finance asks")), Gate(pay=PauseFor("legal asks"))
+    first.name, second.name = "test-gate-1", "test-gate-2"
+    tools = Recording()
+    model = AsyncFakeModel(agent=[call(("c1", "pay", {})), say("Paid.")])
+    a = agent(model, tools.tool("pay"), gates=[first, second])
+    paused = await a.run("Pay.")
+    assert paused.pause == Pause((Waiting("c1", "approval", "finance asks", "test-gate-1"),))
+
+    again = await a.resume(paused.session_id, Resume(approve={"c1": True}))
+    assert again.pause == Pause((Waiting("c1", "approval", "legal asks", "test-gate-2"),))
+    assert tools.ran == []
+
+    done = await a.resume(paused.session_id, Resume(approve={"c1": True}))
+    assert (done.outcome, done.text) == ("completed", "Paid.")
+    assert tools.ran == [("pay", {})]
+    assert (len(first.asked), len(second.asked)) == (1, 2)
 
 
 async def test_invalid_arguments_are_refused_before_any_gate_is_asked() -> None:
@@ -646,3 +710,11 @@ async def test_an_unchanged_resume_keeps_the_thinking_block() -> None:
     paused = await a.run("Pay.")
     await a.resume(paused.session_id, Resume(approve={"c1": True}))
     assert model.turn_calls[1].messages[1] == thought
+
+
+def test_gate_names_must_be_unique() -> None:
+    # Codex adversarial review 2026-12-06: an approval answers gates by name, so two gates
+    # with one name would let approving one skip the other, refusal and all.
+    first, second = Gate(pay=PauseFor("ask")), Gate(pay=Deny("no"))
+    with pytest.raises(ValueError, match="gate names must be unique: test-gate"):
+        agent(AsyncFakeModel(agent=[]), Recording().tool("pay"), gates=[first, second])

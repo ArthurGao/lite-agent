@@ -33,7 +33,9 @@ class Agent:
     model: AsyncToolModel
     system: str = ""
     tools: Sequence[Tool] = ()
-    gates: Sequence[Gate] = ()  # asked in order before a tool runs (design §8)
+    # Asked in order before a tool runs (design §8): the first refusal wins and stops the asking;
+    # a gate that wants a person does not stop it, so a later refusal still wins over it.
+    gates: Sequence[Gate] = ()
     # How to tell the task is done (design §5 rule 3): given the session's log after a text-only
     # turn, return None when it is, or what is still open, which is sent back to the model.
     # Without it a text-only turn ends the run.
@@ -49,6 +51,12 @@ class Agent:
     # What shows old tool results as a placeholder before a call, with no model call (design §6,
     # V=2). Runs before `compaction`. Without it every result is sent whole.
     masking: Masker | None = None
+    # Whether to watch for a model that keeps repeating itself (design §5 rule 12): the first
+    # time one nudge, the second time the run ends with `stop="stuck"`. Off by default.
+    stuck: bool = False
+    # Whether to hide a turn whose every call was refused for its arguments once a later turn
+    # gets its calls right (design §5 rule 13); the log keeps it. Off by default.
+    elide_invalid: bool = False
     sessions: SessionStore = field(default_factory=InMemorySessionStore)
     budget: Budget = field(default_factory=Budget)
     runner: Runner = field(default_factory=InProcessRunner)
@@ -72,6 +80,11 @@ class Agent:
         if repeated:
             raise ValueError(f"tool names must be unique: {', '.join(repeated)}")
         object.__setattr__(self, "gates", tuple(self.gates))
+        # an approval answers the gates that asked, by name (design §8): one name, one gate
+        gate_names = [g.name for g in self.gates]
+        repeated = sorted({n for n in gate_names if gate_names.count(n) > 1})
+        if repeated:
+            raise ValueError(f"gate names must be unique: {', '.join(repeated)}")
         roles = [r for r in (self.role, self.fallback_role) if r is not None]
         if self.compaction is not None:
             self.compaction.check(roles)

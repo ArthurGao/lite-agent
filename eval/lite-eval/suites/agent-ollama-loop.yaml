@@ -1,0 +1,19 @@
+# Loop rules 12 and 13 (lite-agent design §5) on local Ollama, rule 13's before and after:
+# qwen3:8b greedy (the S5b baseline's main config) with stuck detection and elision of corrected
+# invalid turns off, then each on alone. The limit on invalid calls in a row (Budget.mistakes)
+# is off (its default) in all three. Three runs per task. Free but slow: check nothing else is evaluating on
+# Ollama first (`pgrep -fl lite-eval`).
+#   uv run lite-eval run eval/lite-eval/suites/agent-ollama-loop.yaml
+name: agent-ollama-loop
+dataset: ../datasets/agent
+repeats: 3
+timeout_s: 600
+concurrency: 1
+targets:
+  - python: lite_agent.eval_target:agent
+    configs:
+      - {name: qwen3-8b, backend: ollama, model: "qwen3:8b", reasoning_effort: none}
+      - {name: qwen3-8b-stuck, backend: ollama, model: "qwen3:8b", reasoning_effort: none, stuck: true}
+      - {name: qwen3-8b-elide, backend: ollama, model: "qwen3:8b", reasoning_effort: none, elide: true}
+scorers:
+  - exact_match: {field: done, expected: done}

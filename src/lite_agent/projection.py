@@ -16,6 +16,7 @@ from lite_agent.events import (
     ToolResultEvent,
     ToolResultsMasked,
     ToolStarted,
+    TurnsElided,
     UserMessage,
     Waiting,
     turn_of,
@@ -57,6 +58,9 @@ class LastTurn:
     # calls a gate left waiting for a person, as the latest `paused` event recorded them: the
     # wait holds until that person answers, whatever gates a later agent has (§8)
     awaiting: Mapping[str, Waiting] = field(hash=False)
+    # per call, every gate that has asked a person about it in this turn: once the call is
+    # approved, those gates have their answer and are not asked again (§8)
+    asked: Mapping[str, frozenset[str]] = field(hash=False, default_factory=dict)
 
     @property
     def unanswered(self) -> tuple[str, ...]:
@@ -68,6 +72,7 @@ def last_turn(events: Sequence[Event]) -> LastTurn | None:
     started: dict[str, ToolStarted] = {}
     results: dict[str, ToolResultEvent] = {}
     awaiting: dict[str, Waiting] = {}
+    asked: dict[str, frozenset[str]] = {}
     for e in reversed(events):
         if isinstance(e, ToolStarted):
             started[e.call_id] = e
@@ -77,9 +82,10 @@ def last_turn(events: Sequence[Event]) -> LastTurn | None:
             for w in e.waiting:
                 if w.reason == "approval":
                     awaiting.setdefault(w.call_id, w)  # walking back: the latest one wins
+                    asked[w.call_id] = asked.get(w.call_id, frozenset()) | {w.gate}
         elif isinstance(e, ModelTurn):
             turn = turn_of(e.blocks, opaque=False)
-            return LastTurn(turn.tool_calls, turn.text, started, results, awaiting)
+            return LastTurn(turn.tool_calls, turn.text, started, results, awaiting, asked)
     return None
 
 
@@ -94,6 +100,39 @@ def latest_compaction(events: Sequence[Event]) -> Compaction | None:
     """The one compaction that counts: each covers the history from its start, the earlier
     summary included, so the latest stands for everything before its upper bound."""
     return next((e for e in reversed(events) if isinstance(e, Compaction)), None)
+
+
+def compacted_to(events: Sequence[Event]) -> int:
+    """The last seq a summary stands for; 0 when nothing is summarised."""
+    summary = latest_compaction(events)
+    return summary.covers[1] if summary is not None else 0
+
+
+@dataclass(frozen=True)
+class Answered:
+    """A model turn, its tool calls by id, and the results written for them, in log order."""
+
+    turn: ModelTurn
+    calls: Mapping[str, ToolCallBlock] = field(hash=False)
+    results: list[ToolResultEvent] = field(hash=False)
+
+    @property
+    def settled(self) -> bool:
+        """It made calls and every one has its result."""
+        return bool(self.calls) and len(self.results) == len(self.calls)
+
+
+def turns(events: Sequence[Event]) -> list[Answered]:
+    """Every model turn with the results that answer its calls (call ids are unique only
+    within a turn, so a result belongs to the latest turn)."""
+    out: list[Answered] = []
+    for e in events:
+        if isinstance(e, ModelTurn):
+            calls = {b.id: b for b in e.blocks if isinstance(b, ToolCallBlock)}
+            out.append(Answered(e, calls, []))
+        elif isinstance(e, ToolResultEvent) and out and e.call_id in out[-1].calls:
+            out[-1].results.append(e)
+    return out
 
 
 @dataclass(frozen=True)
@@ -112,16 +151,23 @@ def masks(events: Sequence[Event]) -> dict[int, str]:
     return {m.seq: m.shown for e in events if isinstance(e, ToolResultsMasked) for m in e.masked}
 
 
+def elided(events: Sequence[Event]) -> set[int]:
+    """Every seq a `turns_elided` event hides (V=3): whole turns with their results."""
+    return {s for e in events if isinstance(e, TurnsElided) for s in e.seqs}
+
+
 def keyed_history(events: Sequence[Event], *, masked: bool = True) -> list[Shown]:
     """The conversation as the model is shown it, without the system prompt. The latest
     compaction's summary stands for every event it covers (a later compaction takes in an
     earlier one's summary, so only the latest counts); every result of one turn's calls becomes
     one `ToolResults`, in the calls' order. A result a `tool_results_masked` event names shows
-    the text that event recorded, unless `masked` is False (what the masker measures)."""
+    the text that event recorded, unless `masked` is False (what the masker measures). Events a
+    `turns_elided` event names are left out."""
     opaque_from = _opaque_from(events)
     summary = latest_compaction(events)
-    covered = summary.covers[1] if summary is not None else 0
+    covered = compacted_to(events)
     replaced = masks(events) if masked else {}
+    hidden = elided(events)
     shown: list[Shown] = (
         [Shown(Message("user", summary.summary), "summary")] if summary is not None else []
     )
@@ -140,7 +186,7 @@ def keyed_history(events: Sequence[Event], *, masked: bool = True) -> list[Shown
         results.clear()
 
     for e in events:
-        if e.seq <= covered:
+        if e.seq <= covered or e.seq in hidden:
             continue
         if isinstance(e, UserMessage):
             close_turn()

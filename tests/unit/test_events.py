@@ -27,6 +27,7 @@ from lite_agent.events import (
     ToolResultEvent,
     ToolResultsMasked,
     ToolStarted,
+    TurnsElided,
     UsageData,
     UserMessage,
     V,
@@ -112,6 +113,9 @@ ONE_OF_EACH: list[Event] = [
         tokens_after=400,
         **ENVELOPE,
     ),
+    TurnsElided(seq=14, seqs=(4, 6), **ENVELOPE),  # V=3
+    UserMessage(seq=15, text="You keep repeating that call.", origin="stuck", **ENVELOPE),  # V=3
+    RunFinished(seq=16, outcome="failed", stop="stuck", usage=UsageData(), **ENVELOPE),  # V=3
 ]
 
 

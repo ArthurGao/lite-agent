@@ -108,3 +108,20 @@ def test_the_code_version_moves_when_any_of_lite_agents_code_changes(
         path.write_text(path.read_text() + "\n")
         assert code_version() != before, changed
         before = code_version()
+
+
+def test_the_loop_suite_compares_stuck_detection_and_elision_off_and_on() -> None:
+    loaded = load_suite(EVAL / "suites" / "agent-ollama-loop.yaml")
+    (target,) = loaded.spec.targets
+    options = [(c.get("stuck", False), c.get("elide", False)) for c in target.configs]
+    assert options == [(False, False), (True, False), (False, True)]
+    assert {c["model"] for c in target.configs} == {"qwen3:8b"}
+
+
+async def test_stuck_detection_and_elision_are_part_of_the_identity_only_when_on() -> None:
+    off = agent("ollama", "qwen3:8b")
+    assert "stuck" not in off.config() and "elide" not in off.config()  # old results still hit
+    on = agent("ollama", "qwen3:8b", stuck=True, elide=True)
+    assert (on.config()["stuck"], on.config()["elide"]) == (True, True)
+    # on the scripted correct paths neither changes anything: no nudge, nothing to hide
+    assert await outputs(agent(stuck=True, elide=True)) == await outputs(agent())

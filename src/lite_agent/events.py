@@ -4,7 +4,7 @@ persist it. S1 writes the eight types below; later stages add theirs."""
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Annotated, Any, Literal, Self, get_args
+from typing import Annotated, Any, ClassVar, Literal, Self, get_args
 
 from lite_model import AssistantTurn, Opaque, Provenance, Text, ToolCall, Usage
 from lite_model import Block as ModelBlock
@@ -13,9 +13,11 @@ from pydantic.dataclasses import dataclass as record
 
 from lite_agent.errors import EventRejected
 
-V = 2  # the vocabulary version this code writes; it reads every version from 1 up to it
+V = 3  # the vocabulary version this code writes; it reads every version from 1 up to it
 # V=2 (2026-11-26) adds `tool_results_masked`; no V=1 event changed shape, so a V=1 log reads as
-# it was written (design §4).
+# it was written (design §4). V=3 (2026-12-06) adds the stops `stuck` and `mistakes`, the
+# `user_message` origin `stuck` and the event `turns_elided`. An event that uses a V=3 value is
+# written with v=3, so a reader of V=2 refuses it by version instead of misreading it.
 
 Outcome = Literal["completed", "failed", "paused"]
 StopReason = Literal[
@@ -28,7 +30,10 @@ StopReason = Literal[
     "incomplete",
     "paused",
     "error",
+    "stuck",  # V=3: the model kept repeating itself after a nudge (design §5 rule 12)
+    "mistakes",  # V=3: too many invalid calls in a row (design §5 rule 13)
 ]
+
 ErrorKind = Literal[
     "invalid_args", "denied", "exception", "timeout", "truncated_turn", "outcome_unknown"
 ]
@@ -121,6 +126,32 @@ class _Event(_Frozen):
     # The vocabulary version the event's type belongs to (not the newest one): a session that
     # never writes a V=2 type stays readable by a reader that only knows V=1.
     v: int = Field(default=1, ge=1, le=V)
+    # Values added to a type after its first version, by field: value -> the version it arrived
+    # in. An event that uses one is written with that version and refused with a lower one, so
+    # an older reader refuses it by version instead of misreading it (design §4, V=3).
+    _since: ClassVar[dict[str, dict[str, int]]] = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _newer_value_default(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "v" not in data:
+            needed = cls._needs(data)
+            if needed > 1:
+                return {**data, "v": needed}
+        return data
+
+    @model_validator(mode="after")
+    def _newer_value_needs_version(self) -> Self:
+        if self.v < (needed := self._needs(self.__dict__)):
+            raise ValueError(f"a value of {type(self).__name__} exists from version {needed}")
+        return self
+
+    @classmethod
+    def _needs(cls, data: dict[str, Any]) -> int:
+        """The lowest version every field value in `data` exists in."""
+        return max(
+            (since.get(data.get(name, ""), 1) for name, since in cls._since.items()), default=1
+        )
 
 
 class SessionStarted(_Event):
@@ -143,8 +174,10 @@ class UserMessage(_Event):
     type: Literal["user_message"] = "user_message"
     text: str
     # task: what the caller asked.  auto_continue: the harness, after a text-only or cut-off
-    # turn, saying what is still open (design §5 rule 3).
-    origin: Literal["task", "auto_continue"] = "task"
+    # turn, saying what is still open (design §5 rule 3).  stuck (V=3): the harness, after it
+    # saw the model repeat itself, saying so (§5 rule 12).
+    origin: Literal["task", "auto_continue", "stuck"] = "task"
+    _since: ClassVar[dict[str, dict[str, int]]] = {"origin": {"stuck": 3}}
 
 
 class ModelTurn(_Event):
@@ -252,6 +285,23 @@ class ToolResultsMasked(_Event):
         return self
 
 
+class TurnsElided(_Event):
+    """Turns hidden from the model from here on, with their results (design §5 rule 13, V=3):
+    each was a turn whose every call was refused for its arguments, and a later turn got its
+    calls right. They stay in the log; the projection leaves the events named in `seqs` out, so
+    it adds nothing and stays a pure function of the log (§4)."""
+
+    type: Literal["turns_elided"] = "turns_elided"
+    v: int = Field(default=3, ge=3, le=V)  # it did not exist before V=3
+    seqs: tuple[int, ...] = Field(min_length=1)  # each hidden `model_turn` and `tool_result`
+
+    @model_validator(mode="after")
+    def _each_once(self) -> Self:
+        if len(set(self.seqs)) != len(self.seqs):
+            raise ValueError("an elision names each event once")
+        return self
+
+
 class ModelSwitched(_Event):
     """From here to the end of this run the calls go to another role (design §5 rule 11)."""
 
@@ -266,6 +316,7 @@ class RunFinished(_Event):
     outcome: Outcome
     stop: StopReason
     usage: UsageData  # this run's model calls, summed
+    _since: ClassVar[dict[str, dict[str, int]]] = {"stop": {"stuck": 3, "mistakes": 3}}
 
 
 Event = Annotated[
@@ -280,6 +331,7 @@ Event = Annotated[
     | ModelErrorEvent
     | Compaction
     | ToolResultsMasked
+    | TurnsElided
     | ModelSwitched
     | RunFinished,
     Field(discriminator="type"),

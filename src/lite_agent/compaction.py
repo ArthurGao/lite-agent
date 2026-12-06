@@ -17,7 +17,7 @@ from lite_model import AssistantTurn, Message, TurnMessage
 
 from lite_agent.events import Event, ModelTurn
 from lite_agent.neutral import arguments, to_neutral
-from lite_agent.projection import Projection, latest_compaction
+from lite_agent.projection import Projection, compacted_to
 
 # The prompt texts and the summary's framing are lite-context's (its §6), which took them from
 # here (S3b) word for word: SUMMARY is wrapped around the summary when the event is written, so
@@ -120,8 +120,7 @@ class SummaryCompactor:
         return estimate_tokens(projection) > self.context_tokens[role]
 
     def cut(self, events: Sequence[Event]) -> int | None:
-        latest = latest_compaction(events)
-        covered = latest.covers[1] if latest is not None else 0
+        covered = compacted_to(events)
         turns = [e for e in events if isinstance(e, ModelTurn) and e.seq > covered]
         if len(turns) <= self.keep_turns:
             return None

@@ -59,6 +59,8 @@ class AgentTarget:
         temperature: float | None = None,
         mask_at: int | None = None,
         mask_keep: int = 2,
+        stuck: bool = False,
+        elide: bool = False,
     ) -> None:
         self.backend = backend
         self.model = model
@@ -68,6 +70,8 @@ class AgentTarget:
         # Estimated tokens past which old tool results are masked (design §6); None: off
         self.mask_at = mask_at
         self.mask_keep = mask_keep  # the newest batches of results always shown whole
+        self.stuck = stuck  # Agent(stuck=...): nudge, then stop, a model repeating itself (§5)
+        self.elide = elide  # Agent(elide_invalid=...): hide corrected invalid turns (§5)
         self._live: AsyncToolModel | None = None
 
     @property
@@ -86,6 +90,9 @@ class AgentTarget:
                 if self.mask_at is not None
                 else {}
             ),
+            # likewise only when on
+            **({"stuck": True} if self.stuck else {}),
+            **({"elide": True} if self.elide else {}),
         }
 
     def versions(self) -> dict[str, str]:
@@ -130,7 +137,13 @@ class AgentTarget:
             if self.mask_at is not None
             else None
         )
-        run = await run_task(task, self._model(task), masking=masking)
+        run = await run_task(
+            task,
+            self._model(task),
+            masking=masking,
+            stuck=self.stuck,
+            elide_invalid=self.elide,
+        )
         m = run.metrics
         spans = [Span(kind="event", name=e.type, attrs={"seq": e.seq}) for e in run.events]
         usage = Usage(input_tokens=m.input_tokens, output_tokens=m.output_tokens)
@@ -148,9 +161,20 @@ def agent(
     temperature: float | None = None,
     mask_at: int | None = None,
     mask_keep: int = 2,
+    stuck: bool = False,
+    elide: bool = False,
 ) -> AgentTarget:
     """The suites' entry point (`python: lite_agent.eval_target:agent`)."""
-    return AgentTarget(backend, model, reasoning_effort, temperature, mask_at, mask_keep)
+    return AgentTarget(
+        backend,
+        model,
+        reasoning_effort,
+        temperature,
+        mask_at=mask_at,
+        mask_keep=mask_keep,
+        stuck=stuck,
+        elide=elide,
+    )
 
 
 __all__ = ["SYSTEM", "TASKS", "AgentTarget", "agent"]

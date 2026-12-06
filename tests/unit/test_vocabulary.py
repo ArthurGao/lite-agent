@@ -16,7 +16,8 @@ from lite_agent.events import EVENT_TYPES, V
 FROZEN = {
     1: "f35f152a1fd02b1b",
     2: "506737d964eb32f6",
-}  # v0.1.0, 2026-11-21; V=2: tool_results_masked
+    3: "1ef01d19d4d9dcbc",
+}  # v0.1.0, 2026-11-21; V=2: tool_results_masked; V=3: turns_elided, stops, origin stuck
 
 
 def fingerprint() -> str:
